@@ -1,0 +1,1095 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>新闻摘要系统</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+</head>
+<body>
+<div class="app">
+    <header class="topbar">
+        <div class="topbar-brand">
+            <h1>新闻摘要系统</h1>
+            <span>抓取正文 · Qwen 摘要 · 本地 SQLite 持久化</span>
+        </div>
+        <div class="topbar-metrics">
+            <div class="metric" title="全部条目"><b id="totalCount">0</b><small>全部</small></div>
+            <div class="metric" title="今日创建"><b id="todayCount">0</b><small>今日</small></div>
+            <div class="metric" title="摘要已完成"><b id="completedCount">0</b><small>已完成</small></div>
+            <div class="metric" title="收藏"><b id="favoriteCount">0</b><small>收藏</small></div>
+        </div>
+        <div class="topbar-actions">
+            <button type="button" class="btn btn-ghost btn-xs" onclick="openLlmConfigModal()">模型配置</button>
+            <button type="button" class="btn btn-ghost btn-xs" onclick="refreshAll()">刷新列表</button>
+            <button type="button" class="btn btn-ghost btn-xs" onclick="exportNews()">导出已完成</button>
+        </div>
+    </header>
+
+    <div class="workspace">
+        <aside class="sidebar">
+            <div class="sidebar-section">
+                <h2>添加新闻</h2>
+                <div class="mode-tabs" role="tablist">
+                    <button type="button" id="tabSingle" class="active" onclick="setAddMode('single')">单条链接</button>
+                    <button type="button" id="tabAnalyze" onclick="setAddMode('analyze')">站点分析</button>
+                </div>
+                <div id="panelSingle" class="panel-add show">
+                    <textarea id="newsUrl" placeholder="每行一条 https:// 文章链接，Ctrl+Enter 提交"></textarea>
+                    <div class="sidebar-actions">
+                        <button type="button" class="btn btn-primary" id="addBtn" onclick="addNews()">添加并摘要</button>
+                    </div>
+                </div>
+                <div id="panelAnalyze" class="panel-add">
+                    <p class="panel-analyze-hint">粘贴该新闻主站下任意文章或栏目页链接，系统将解析域名并按<strong>指定条数</strong>抓取最新文章入库（优先 RSS，其次首页链接）。</p>
+                    <input type="url" id="analyzeUrl" placeholder="https://示例新闻网/…" class="analyze-url-input">
+                    <div class="analyze-fetch-row">
+                        <div class="analyze-count-row">
+                            <input type="number" id="analyzeCount" min="1" max="50" value="5" title="抓取条数，单次最多 50 条" aria-label="抓取条数">
+                            <span class="analyze-count-suffix">条（1–50）</span>
+                        </div>
+                        <div class="sidebar-actions analyze-fetch-actions">
+                            <button type="button" class="btn btn-primary" id="analyzeBtn" onclick="analyzeSite()">开始抓取</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="sidebar-section" style="flex-shrink:0;">
+                <h2>分类</h2>
+                <div id="categoryList" class="category-scroll" style="max-height:140px;"></div>
+            </div>
+            <div class="sidebar-charts-block">
+                <h2 class="sidebar-charts-title">分布 / 趋势</h2>
+                <div class="charts-row">
+                    <div class="chart-box">
+                        <span class="chart-box-label">分类分布</span>
+                        <div class="chart-canvas-wrap"><canvas id="categoryChart"></canvas></div>
+                    </div>
+                    <div class="chart-box">
+                        <span class="chart-box-label">近日趋势</span>
+                        <div class="chart-canvas-wrap"><canvas id="trendChart"></canvas></div>
+                    </div>
+                </div>
+            </div>
+        </aside>
+
+        <main class="main">
+            <div class="toolbar">
+                <input type="text" class="search" id="searchInput" placeholder="搜索标题、摘要、标签" oninput="filterNews()">
+                <select id="categoryFilter" onchange="onCategoryFilterChange()"><option value="all">全部分类</option></select>
+                <select id="filterSelect" onchange="filterNews()">
+                    <option value="all">全部状态</option>
+                    <option value="completed">已完成</option>
+                    <option value="processing">处理中</option>
+                    <option value="failed">失败</option>
+                </select>
+                <select id="sortSelect" onchange="changeSort()">
+                    <option value="date">按时间</option>
+                    <option value="quality">按质量分</option>
+                    <option value="readtime">按阅读时长</option>
+                    <option value="favorite">收藏优先</option>
+                </select>
+                <input type="date" id="startDate" onchange="applyDateFilter()">
+                <span style="color:#9ca3af;">—</span>
+                <input type="date" id="endDate" onchange="applyDateFilter()">
+                <button type="button" class="btn btn-secondary btn-xs" onclick="clearDateFilter()">清除日期</button>
+                <div class="toolbar-spacer"></div>
+                <button type="button" class="btn btn-secondary btn-xs" id="selectModeBtn" onclick="toggleSelectMode()">批量选择</button>
+            </div>
+
+            <div id="batchBar" class="batch-bar">
+                <span id="selectedCount">已选 0 条</span>
+                <button type="button" class="btn btn-secondary btn-xs" onclick="batchFavorite()">收藏</button>
+                <button type="button" class="btn btn-danger btn-xs" onclick="batchDelete()">删除</button>
+                <button type="button" class="btn btn-secondary btn-xs" onclick="cancelSelectMode()">取消</button>
+            </div>
+
+            <div class="messages">
+                <div id="errorMsg" class="msg error" style="display:none;"></div>
+                <div id="successMsg" class="msg success" style="display:none;"></div>
+            </div>
+
+            <div class="table-wrap">
+                <table class="data" id="newsTable">
+                    <thead>
+                        <tr>
+                            <th class="col-check" id="thCheck"></th>
+                            <th class="col-title">标题</th>
+                            <th class="col-cat">分类</th>
+                            <th class="col-status">状态</th>
+                            <th class="col-date">日期</th>
+                            <th class="col-sum">摘要</th>
+                            <th class="col-meta">阅读</th>
+                            <th class="col-meta">质量</th>
+                            <th class="col-actions">操作</th>
+                        </tr>
+                    </thead>
+                    <tbody id="newsTableBody"></tbody>
+                </table>
+            </div>
+            <div class="pagination" id="pagination"></div>
+        </main>
+    </div>
+</div>
+
+<div id="loadingOverlay" class="loading-overlay"><span id="loadingText">处理中…</span></div>
+
+<div id="previewModal" class="modal" role="dialog" aria-modal="true">
+    <div class="modal-panel">
+        <div class="modal-head">
+            <h2 id="previewTitle">标题</h2>
+            <button type="button" class="modal-close" onclick="closePreview()" aria-label="关闭">&times;</button>
+        </div>
+        <div class="modal-meta">
+            <div>
+                <label>手动分类</label>
+                <select id="modalCategorySelect" onchange="saveModalCategory()"></select>
+            </div>
+            <div><label>阅读时长</label><span id="previewReadTime">—</span></div>
+            <div><label>质量分</label><span id="previewQuality">—</span></div>
+            <div><label>原文</label><a id="previewUrl" class="link" href="#" target="_blank" rel="noopener">打开链接</a></div>
+        </div>
+        <div class="modal-body">
+            <div class="modal-block">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+                    <h3 style="margin:0;">摘要</h3>
+                    <label style="font-size:11px;color:#6b7280;cursor:pointer;user-select:none;">
+                        <input type="checkbox" id="readModeToggle" onchange="toggleSummaryReadMode()"> 阅读模式（大字）
+                    </label>
+                </div>
+                <div id="previewSummary" class="summary">—</div>
+            </div>
+            <div class="tag-input-row">
+                <div class="tags" id="previewTags"></div>
+                <input type="text" id="tagInput" placeholder="添加标签，回车确认" onkeydown="handleTagInput(event)">
+            </div>
+            <div class="modal-block">
+                <h3>正文（节选）</h3>
+                <div id="previewContent" class="content"></div>
+            </div>
+        </div>
+        <div class="modal-foot">
+            <div class="read-group">
+                <button type="button" class="btn btn-secondary btn-xs" id="btnSpeakSummary" onclick="speakCurrentSummary()">朗读摘要</button>
+                <button type="button" class="btn btn-secondary btn-xs" onclick="stopSpeaking()">停止朗读</button>
+            </div>
+            <button type="button" class="btn btn-secondary btn-xs" onclick="toggleFavorite(currentPreviewId)">收藏 / 取消</button>
+            <button type="button" class="btn btn-secondary btn-xs" onclick="refreshSummary(currentPreviewId)">重新生成摘要</button>
+            <button type="button" class="btn btn-danger btn-xs" onclick="deleteNews(currentPreviewId); closePreview();">删除</button>
+        </div>
+    </div>
+</div>
+
+<div id="llmConfigModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="llmConfigTitle">
+    <div class="modal-panel modal-panel-sm">
+        <div class="modal-head">
+            <h2 id="llmConfigTitle">大模型 API 配置</h2>
+            <button type="button" class="modal-close" onclick="closeLlmConfigModal()" aria-label="关闭">&times;</button>
+        </div>
+        <div class="modal-body llm-config-body">
+            <p class="llm-config-intro">配置保存在本地 <code>news.db</code> 的 <code>app_settings</code> 表中；未填项回退到环境变量 <code>QWEN_*</code>（若已设置）。API Key 不会回显，仅显示是否已配置。</p>
+            <div class="llm-form-row">
+                <label for="llmApiUrl">API 地址</label>
+                <input type="url" id="llmApiUrl" autocomplete="off" placeholder="DashScope 兼容地址">
+            </div>
+            <div class="llm-form-row">
+                <label for="llmModel">模型名称</label>
+                <input type="text" id="llmModel" autocomplete="off" placeholder="例如 qwen-turbo">
+            </div>
+            <div class="llm-form-row llm-form-inline">
+                <div>
+                    <label for="llmMaxTokens">max_tokens</label>
+                    <input type="number" id="llmMaxTokens" min="64" max="8192" step="1">
+                </div>
+                <div>
+                    <label for="llmTemperature">temperature</label>
+                    <input type="number" id="llmTemperature" min="0" max="2" step="0.05">
+                </div>
+            </div>
+            <div class="llm-form-row">
+                <label for="llmApiKey">API Key <span id="llmApiKeyHint" class="llm-hint"></span></label>
+                <input type="password" id="llmApiKey" autocomplete="new-password" placeholder="留空表示不修改已保存的密钥">
+            </div>
+            <div class="llm-form-row llm-checkbox-row">
+                <label><input type="checkbox" id="llmClearKey"> 清除已保存的密钥（改用环境变量或重新填写）</label>
+            </div>
+        </div>
+        <div class="modal-foot">
+            <button type="button" class="btn btn-secondary btn-xs" onclick="closeLlmConfigModal()">取消</button>
+            <button type="button" class="btn btn-primary btn-xs" onclick="saveLlmConfig()">保存</button>
+        </div>
+    </div>
+</div>
+
+<script>
+let allNews = [];
+let categoryPresets = [];
+let currentPreviewId = null;
+let selectMode = false;
+let selectedIds = new Set();
+let currentPage = 1;
+const PAGE_SIZE_KEY = 'news_list_page_size';
+const PAGE_SIZE_OPTIONS = [10, 20, 50, 100];
+
+function getStoredPageSize() {
+    const v = parseInt(localStorage.getItem(PAGE_SIZE_KEY), 10);
+    return PAGE_SIZE_OPTIONS.includes(v) ? v : 20;
+}
+let pageSize = getStoredPageSize();
+
+function onPageSizeChange(val) {
+    const n = parseInt(val, 10);
+    if (!PAGE_SIZE_OPTIONS.includes(n)) return;
+    localStorage.setItem(PAGE_SIZE_KEY, String(n));
+    pageSize = n;
+    currentPage = 1;
+    filterNews(false);
+}
+
+let categoryChart = null;
+let trendChart = null;
+let focusedRowId = null;
+let pollInterval = null;
+
+function buildNewsApiUrl() {
+    const category = document.getElementById('categoryFilter').value;
+    const startDate = document.getElementById('startDate').value;
+    const endDate = document.getElementById('endDate').value;
+    const params = new URLSearchParams();
+    if (category && category !== 'all') params.append('category', category);
+    if (startDate) params.append('start_date', startDate);
+    if (endDate) params.append('end_date', endDate);
+    return '/api/news' + (params.toString() ? '?' + params.toString() : '');
+}
+
+function setAddMode(mode) {
+    document.getElementById('tabSingle').classList.toggle('active', mode === 'single');
+    document.getElementById('tabAnalyze').classList.toggle('active', mode === 'analyze');
+    document.getElementById('panelSingle').classList.toggle('show', mode === 'single');
+    document.getElementById('panelAnalyze').classList.toggle('show', mode === 'analyze');
+}
+
+function getAnalyzeMaxCount() {
+    const el = document.getElementById('analyzeCount');
+    let n = parseInt(el.value, 10);
+    if (Number.isNaN(n)) n = 5;
+    n = Math.max(1, Math.min(50, n));
+    el.value = n;
+    try {
+        localStorage.setItem('analyze_site_max_count', String(n));
+    } catch (e) { /* ignore */ }
+    return n;
+}
+
+async function analyzeSite() {
+    const url = document.getElementById('analyzeUrl').value.trim();
+    if (!url.startsWith('http://') && !url.startsWith('https://')) {
+        showError('请输入以 http:// 或 https:// 开头的链接');
+        return;
+    }
+    const maxCount = getAnalyzeMaxCount();
+    hideError();
+    const btn = document.getElementById('analyzeBtn');
+    btn.disabled = true;
+    showLoading('正在解析主站并抓取文章…');
+    try {
+        const r = await fetch('/api/analyze-site', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url, max_count: maxCount })
+        });
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || '分析失败');
+        let msg = data.message || '已提交';
+        if (data.errors && data.errors.length) {
+            msg += ' · 跳过：' + data.errors.map(e => `${e.error}(${e.url})`).join('；');
+        }
+        showSuccess(msg);
+        startPolling();
+        await loadStats();
+    } catch (e) {
+        showError(e.message || '分析失败');
+    } finally {
+        hideLoading();
+        btn.disabled = false;
+    }
+}
+
+function speakText(text) {
+    if (!text || !String(text).trim()) {
+        showError('没有可朗读的文本');
+        return;
+    }
+    if (!('speechSynthesis' in window)) {
+        showError('当前浏览器不支持语音朗读');
+        return;
+    }
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(String(text).trim());
+    u.lang = 'zh-CN';
+    u.rate = 0.95;
+    speechSynthesis.speak(u);
+}
+
+function speakCurrentSummary() {
+    const el = document.getElementById('previewSummary');
+    const t = el && el.textContent ? el.textContent.trim() : '';
+    if (!t || t === '—' || t === '暂无摘要') {
+        showError('暂无摘要，请等待生成完成');
+        return;
+    }
+    speakText(t);
+}
+
+function speakSummaryById(id) {
+    const n = allNews.find(x => x.id === id);
+    if (!n) return;
+    const t = (n.summary || '').trim();
+    if (!t || n.status !== 'completed') {
+        showError('暂无可用摘要');
+        return;
+    }
+    speakText(t);
+}
+
+function stopSpeaking() {
+    if ('speechSynthesis' in window) speechSynthesis.cancel();
+}
+
+function toggleSummaryReadMode() {
+    const el = document.getElementById('previewSummary');
+    const on = document.getElementById('readModeToggle').checked;
+    el.classList.toggle('reading-mode', on);
+}
+
+function showLoading(text) {
+    const el = document.getElementById('loadingOverlay');
+    document.getElementById('loadingText').textContent = text || '处理中…';
+    el.classList.add('show');
+}
+function hideLoading() {
+    document.getElementById('loadingOverlay').classList.remove('show');
+}
+
+function showError(msg) {
+    const e = document.getElementById('errorMsg');
+    e.textContent = msg;
+    e.style.display = 'block';
+    document.getElementById('successMsg').style.display = 'none';
+}
+function hideError() {
+    document.getElementById('errorMsg').style.display = 'none';
+}
+function showSuccess(msg) {
+    const s = document.getElementById('successMsg');
+    s.textContent = msg;
+    s.style.display = 'block';
+    document.getElementById('errorMsg').style.display = 'none';
+    setTimeout(() => { s.style.display = 'none'; }, 3500);
+}
+
+function escapeHtml(text) {
+    if (text == null) return '';
+    const d = document.createElement('div');
+    d.textContent = text;
+    return d.innerHTML;
+}
+
+function buildCategoryOptions(selected) {
+    const sel = selected || '未分类';
+    return categoryPresets.map(c =>
+        `<option value="${escapeHtml(c)}"${c === sel ? ' selected' : ''}>${escapeHtml(c)}</option>`
+    ).join('');
+}
+
+async function loadCategoryPresets() {
+    try {
+        const r = await fetch('/api/category-presets');
+        const d = await r.json();
+        categoryPresets = d.categories || [];
+        fillCategoryFilter();
+        fillModalCategorySelect();
+    } catch (e) {
+        console.error(e);
+        categoryPresets = ['科技','财经','政治','体育','娱乐','教育','健康','国际','社会','文化','未分类'];
+        fillCategoryFilter();
+        fillModalCategorySelect();
+    }
+}
+
+function fillCategoryFilter() {
+    const cf = document.getElementById('categoryFilter');
+    const current = cf.value;
+    cf.innerHTML = '<option value="all">全部分类</option>';
+    const seen = new Set();
+    categoryPresets.forEach(c => {
+        if (!seen.has(c)) { seen.add(c); cf.add(new Option(c, c)); }
+    });
+    (allNews || []).forEach(n => {
+        const c = n.category || '未分类';
+        if (c && !seen.has(c)) { seen.add(c); cf.add(new Option(c, c)); }
+    });
+    if ([...cf.options].some(o => o.value === current)) cf.value = current;
+}
+
+function fillModalCategorySelect() {
+    const m = document.getElementById('modalCategorySelect');
+    const cur = m.value;
+    m.innerHTML = buildCategoryOptions(currentPreviewId ? (allNews.find(n => n.id === currentPreviewId) || {}).category : '未分类');
+    if (cur && [...m.options].some(o => o.value === cur)) m.value = cur;
+}
+
+async function saveModalCategory() {
+    if (!currentPreviewId) return;
+    const cat = document.getElementById('modalCategorySelect').value;
+    await setNewsCategory(currentPreviewId, cat);
+}
+
+async function setNewsCategory(id, category) {
+    try {
+        const r = await fetch(`/api/news/${id}/category`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ category })
+        });
+        if (!r.ok) {
+            const err = await r.json().catch(() => ({}));
+            showError(err.error || '分类更新失败');
+            return;
+        }
+        const item = allNews.find(n => n.id === id);
+        if (item) item.category = category;
+        await loadNews();
+        await loadStats();
+        showSuccess('分类已更新');
+    } catch (e) {
+        showError('分类更新失败');
+    }
+}
+
+async function loadStats() {
+    try {
+        const r = await fetch('/api/stats');
+        const stats = await r.json();
+        document.getElementById('totalCount').textContent = stats.total ?? 0;
+        document.getElementById('todayCount').textContent = stats.today ?? 0;
+        document.getElementById('completedCount').textContent = stats.completed ?? 0;
+        document.getElementById('favoriteCount').textContent = stats.favorites ?? 0;
+        renderCategorySidebar(stats.categories || []);
+        updateCharts(stats);
+    } catch (e) {
+        console.error(e);
+    }
+}
+
+function renderCategorySidebar(categories) {
+    const el = document.getElementById('categoryList');
+    if (!categories.length) {
+        el.innerHTML = '<div style="color:#6b7280;font-size:12px;">暂无</div>';
+        return;
+    }
+    const total = categories.reduce((s, c) => s + c.count, 0);
+    el.innerHTML = categories.map(c => {
+        const pct = total ? Math.round((c.count / total) * 100) : 0;
+        const cur = document.getElementById('categoryFilter').value;
+        const active = cur === c.name ? ' active' : '';
+        return `<div class="category-item${active}" onclick="filterByCategory('${escapeHtml(c.name)}')">
+            <span>${escapeHtml(c.name)}</span><span style="color:#6b7280;">${c.count} · ${pct}%</span>
+        </div>`;
+    }).join('');
+}
+
+async function filterByCategory(name) {
+    document.getElementById('categoryFilter').value = name;
+    await loadNews();
+}
+
+function updateCharts(stats) {
+    const textColor = '#374151';
+    const gridColor = 'rgba(0,0,0,0.06)';
+    if (categoryChart) categoryChart.destroy();
+    if (trendChart) trendChart.destroy();
+    const catCtx = document.getElementById('categoryChart').getContext('2d');
+    categoryChart = new Chart(catCtx, {
+        type: 'doughnut',
+        data: {
+            labels: (stats.categories || []).map(c => c.name),
+            datasets: [{
+                data: (stats.categories || []).map(c => c.count),
+                backgroundColor: ['#1e40af','#2563eb','#3b82f6','#60a5fa','#93c5fd','#64748b','#94a3b8'],
+                borderWidth: 0
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            layout: { padding: 4 },
+            plugins: { legend: { display: false } },
+            cutout: '55%'
+        }
+    });
+    const trCtx = document.getElementById('trendChart').getContext('2d');
+    trendChart = new Chart(trCtx, {
+        type: 'line',
+        data: {
+            labels: (stats.daily || []).map(d => d.date),
+            datasets: [{
+                data: (stats.daily || []).map(d => d.count),
+                borderColor: '#1e40af',
+                backgroundColor: 'rgba(30,64,175,0.08)',
+                fill: true,
+                tension: 0.35,
+                pointRadius: 2,
+                borderWidth: 2
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            layout: { padding: { top: 2, right: 2, bottom: 0, left: 0 } },
+            plugins: { legend: { display: false } },
+            scales: {
+                x: { ticks: { color: textColor, maxRotation: 0, font: { size: 10 } }, grid: { color: gridColor } },
+                y: { beginAtZero: true, ticks: { color: textColor, stepSize: 1, font: { size: 10 } }, grid: { color: gridColor } }
+            }
+        }
+    });
+    requestAnimationFrame(() => {
+        if (categoryChart) categoryChart.resize();
+        if (trendChart) trendChart.resize();
+    });
+}
+
+async function addNews() {
+    const urlInput = document.getElementById('newsUrl');
+    const text = urlInput.value.trim();
+    if (!text) {
+        showError('请输入新闻链接');
+        return;
+    }
+    hideError();
+    document.getElementById('addBtn').disabled = true;
+    showLoading('抓取并排队生成摘要…');
+    try {
+        const r = await fetch('/api/news', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ urls: text })
+        });
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || '添加失败');
+        urlInput.value = '';
+        if (data.message) showSuccess(data.message);
+        if (data.errors && data.errors.length) {
+            showError(data.errors.map(e => `${e.url}: ${e.error}`).join('；'));
+        }
+        startPolling();
+        loadStats();
+    } catch (e) {
+        showError(e.message || '添加失败');
+    } finally {
+        hideLoading();
+        document.getElementById('addBtn').disabled = false;
+    }
+}
+
+async function loadNews() {
+    const url = buildNewsApiUrl();
+    try {
+        const r = await fetch(url);
+        const data = await r.json();
+        allNews = data.news || [];
+        fillCategoryFilter();
+        filterNews(true);
+        await loadStats();
+    } catch (e) {
+        console.error(e);
+    }
+}
+
+async function onCategoryFilterChange() {
+    await loadNews();
+}
+
+function changeSort() {
+    filterNews();
+}
+
+function getSortedNews(list) {
+    const sortBy = document.getElementById('sortSelect').value;
+    const arr = [...list];
+    if (sortBy === 'favorite') {
+        arr.sort((a, b) => (b.favorite || 0) - (a.favorite || 0));
+    } else if (sortBy === 'quality') {
+        arr.sort((a, b) => (b.quality_score || 0) - (a.quality_score || 0));
+    } else if (sortBy === 'readtime') {
+        arr.sort((a, b) => (b.read_time || 0) - (a.read_time || 0));
+    } else {
+        arr.sort((a, b) => {
+            const da = new Date(a.published_date || a.created_at || 0);
+            const db = new Date(b.published_date || b.created_at || 0);
+            return db - da;
+        });
+    }
+    return arr;
+}
+
+function filterNews(resetPage) {
+    if (resetPage === undefined) resetPage = true;
+    const keyword = document.getElementById('searchInput').value.trim().toLowerCase();
+    const statusFilter = document.getElementById('filterSelect').value;
+    const categoryFilter = document.getElementById('categoryFilter').value;
+    const startDate = document.getElementById('startDate').value;
+    const endDate = document.getElementById('endDate').value;
+
+    let filtered = [...allNews];
+
+    if (categoryFilter !== 'all') {
+        filtered = filtered.filter(n => (n.category || '未分类') === categoryFilter);
+    }
+    if (statusFilter !== 'all') {
+        filtered = filtered.filter(n => n.status === statusFilter);
+    }
+    if (keyword) {
+        filtered = filtered.filter(n => {
+            const t = (n.title || '').toLowerCase();
+            const s = (n.summary || '').toLowerCase();
+            const g = (n.tags || '').toLowerCase();
+            return t.includes(keyword) || s.includes(keyword) || g.includes(keyword);
+        });
+    }
+    if (startDate || endDate) {
+        filtered = filtered.filter(n => {
+            const raw = n.published_date || n.created_at;
+            if (!raw) return true;
+            const dt = new Date(String(raw).replace(/\//g, '-'));
+            if (isNaN(dt.getTime())) return true;
+            const start = startDate ? new Date(startDate) : null;
+            const end = endDate ? new Date(endDate + 'T23:59:59') : null;
+            if (start && end) return dt >= start && dt <= end;
+            if (start) return dt >= start;
+            if (end) return dt <= end;
+            return true;
+        });
+    }
+
+    filtered = getSortedNews(filtered);
+    if (resetPage) currentPage = 1;
+    const maxPage = Math.max(1, Math.ceil(filtered.length / pageSize));
+    if (currentPage > maxPage) currentPage = maxPage;
+    renderTable(filtered);
+}
+
+function applyDateFilter() {
+    loadNews();
+}
+
+function clearDateFilter() {
+    document.getElementById('startDate').value = '';
+    document.getElementById('endDate').value = '';
+    loadNews();
+}
+
+function renderTable(news) {
+    const tbody = document.getElementById('newsTableBody');
+    const thCheck = document.getElementById('thCheck');
+    thCheck.textContent = selectMode ? '选' : '';
+
+    if (!news.length) {
+        tbody.innerHTML = `<tr><td colspan="9" class="empty"><b>暂无数据</b>在左侧粘贴链接添加；数据库文件位于应用目录 news.db</td></tr>`;
+        document.getElementById('pagination').innerHTML = '';
+        return;
+    }
+
+    const totalPages = Math.ceil(news.length / pageSize);
+    const start = (currentPage - 1) * pageSize;
+    const page = news.slice(start, start + pageSize);
+
+    tbody.innerHTML = page.map(n => {
+        const st = n.status === 'completed' ? 'completed' : n.status === 'failed' ? 'failed' : 'processing';
+        const badge = st === 'completed' ? '<span class="badge badge-ok">完成</span>' :
+            st === 'failed' ? '<span class="badge badge-err">失败</span>' :
+            '<span class="badge badge-warn">处理中</span>';
+        const sum = n.status === 'completed' ? escapeHtml(n.summary || '') :
+            st === 'failed' ? '生成失败，可重试' : '摘要生成中…';
+        const rt = n.read_time || Math.max(1, Math.round((n.content || '').length / 500));
+        const q = n.quality_score != null ? n.quality_score : '—';
+        const dt = formatDateShort(n.published_date || n.created_at);
+        const fav = n.favorite === 1 ? '★ ' : '';
+        const chk = selectMode ? `<input type="checkbox" data-id="${n.id}" ${selectedIds.has(n.id) ? 'checked' : ''} onclick="event.stopPropagation();toggleSelect(${n.id})">` : '';
+        const rowFocus = focusedRowId === n.id ? ' focused' : '';
+        return `<tr class="${rowFocus}" data-id="${n.id}" onclick="onRowClick(event, ${n.id})">
+            <td class="col-check">${chk}</td>
+            <td class="col-title"><span class="title-cell">${fav}${escapeHtml(n.title || '无标题')}</span></td>
+            <td class="col-cat" onclick="event.stopPropagation()">
+                <select class="cat-sel" data-id="${n.id}" onchange="setNewsCategory(${n.id}, this.value)">${buildCategoryOptions(n.category)}</select>
+            </td>
+            <td class="col-status">${badge}</td>
+            <td class="col-date">${escapeHtml(dt)}</td>
+            <td class="col-sum"><div class="summary-truncate">${sum}</div></td>
+            <td class="col-meta">${rt}′</td>
+            <td class="col-meta">${q}</td>
+            <td class="col-actions" onclick="event.stopPropagation()">
+                <button type="button" class="btn btn-secondary btn-xs" onclick="showPreview(${n.id})">详情</button>
+                ${st === 'completed' && (n.summary || '').trim() ? `<button type="button" class="btn btn-secondary btn-xs" onclick="speakSummaryById(${n.id})" title="朗读摘要">朗读</button>` : ''}
+                ${st === 'completed' ? `<button type="button" class="btn btn-secondary btn-xs" onclick="refreshSummary(${n.id})">重摘要</button>` : ''}
+                ${st === 'failed' ? `<button type="button" class="btn btn-secondary btn-xs" onclick="refreshSummary(${n.id})">重试</button>` : ''}
+                <button type="button" class="btn btn-danger btn-xs" onclick="deleteNews(${n.id})">删</button>
+            </td>
+        </tr>`;
+    }).join('');
+
+    const opts = PAGE_SIZE_OPTIONS.map(o =>
+        `<option value="${o}"${o === pageSize ? ' selected' : ''}>${o}</option>`
+    ).join('');
+    const pag = `
+        <div class="pagination-bar">
+            <div class="pagination-meta">
+                <span class="pagination-total">共 <b>${news.length}</b> 条</span>
+                <label class="pagination-label">每页
+                    <select class="pagination-select" title="每页条数" onchange="onPageSizeChange(this.value)">${opts}</select>
+                    条
+                </label>
+                <span class="pagination-pageinfo">第 ${currentPage} / ${totalPages} 页</span>
+            </div>
+            <div class="pagination-btns">
+                <button type="button" class="btn btn-secondary btn-xs" ${currentPage <= 1 ? 'disabled' : ''} onclick="goPage(1)">首页</button>
+                <button type="button" class="btn btn-secondary btn-xs" ${currentPage <= 1 ? 'disabled' : ''} onclick="goPage(${currentPage - 1})">上一页</button>
+                <button type="button" class="btn btn-secondary btn-xs" ${currentPage >= totalPages ? 'disabled' : ''} onclick="goPage(${currentPage + 1})">下一页</button>
+                <button type="button" class="btn btn-secondary btn-xs" ${currentPage >= totalPages ? 'disabled' : ''} onclick="goPage(${totalPages})">末页</button>
+            </div>
+        </div>`;
+    document.getElementById('pagination').innerHTML = pag;
+}
+
+function goPage(p) {
+    currentPage = p;
+    filterNews(false);
+}
+
+function onRowClick(ev, id) {
+    if (selectMode) {
+        toggleSelect(id);
+        return;
+    }
+    focusedRowId = id;
+    document.querySelectorAll('#newsTableBody tr').forEach(tr => tr.classList.remove('focused'));
+    const row = document.querySelector(`#newsTableBody tr[data-id="${id}"]`);
+    if (row) row.classList.add('focused');
+    if (ev.detail === 2) showPreview(id);
+}
+
+function formatDateShort(dateStr) {
+    if (!dateStr) return '—';
+    const d = new Date(String(dateStr).replace(/\//g, '-'));
+    if (isNaN(d.getTime())) return '—';
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+}
+
+function toggleSelectMode() {
+    selectMode = !selectMode;
+    selectedIds.clear();
+    const bar = document.getElementById('batchBar');
+    const btn = document.getElementById('selectModeBtn');
+    if (selectMode) {
+        bar.classList.add('show');
+        btn.textContent = '退出批量';
+    } else {
+        bar.classList.remove('show');
+        btn.textContent = '批量选择';
+    }
+    filterNews(true);
+}
+
+function cancelSelectMode() {
+    selectMode = false;
+    selectedIds.clear();
+    document.getElementById('batchBar').classList.remove('show');
+    document.getElementById('selectModeBtn').textContent = '批量选择';
+    filterNews(true);
+}
+
+function toggleSelect(id) {
+    if (selectedIds.has(id)) selectedIds.delete(id);
+    else selectedIds.add(id);
+    document.getElementById('selectedCount').textContent = `已选 ${selectedIds.size} 条`;
+    filterNews(false);
+}
+
+async function batchDelete() {
+    if (!selectedIds.size) return showError('请先选择');
+    if (!confirm(`删除选中的 ${selectedIds.size} 条？`)) return;
+    const r = await fetch('/api/news/batch-delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: [...selectedIds] })
+    });
+    const d = await r.json();
+    if (r.ok) {
+        showSuccess(d.message || '已删除');
+        cancelSelectMode();
+        loadNews();
+        loadStats();
+    } else showError(d.error || '删除失败');
+}
+
+async function batchFavorite() {
+    if (!selectedIds.size) return showError('请先选择');
+    for (const id of selectedIds) {
+        await fetch(`/api/news/${id}/favorite`, { method: 'POST' });
+    }
+    showSuccess('已更新收藏');
+    cancelSelectMode();
+    loadNews();
+    loadStats();
+}
+
+async function deleteNews(id) {
+    if (!id) return;
+    if (!confirm('确定删除该条？')) return;
+    const r = await fetch(`/api/news/${id}`, { method: 'DELETE' });
+    if (r.ok) {
+        loadNews();
+        loadStats();
+        showSuccess('已删除');
+    }
+}
+
+async function refreshSummary(id) {
+    const r = await fetch(`/api/news/${id}/refresh`, { method: 'POST' });
+    if (r.ok) {
+        showSuccess('已排队重新生成摘要');
+        startPolling();
+    }
+}
+
+async function toggleFavorite(id) {
+    const r = await fetch(`/api/news/${id}/favorite`, { method: 'POST' });
+    if (r.ok) {
+        loadNews();
+        loadStats();
+    }
+}
+
+function startPolling() {
+    if (pollInterval) clearInterval(pollInterval);
+    pollInterval = setInterval(async () => {
+        const r = await fetch(buildNewsApiUrl());
+        const d = await r.json();
+        const list = d.news || [];
+        const busy = list.some(n => n.status === 'processing');
+        allNews = list;
+        fillCategoryFilter();
+        filterNews(false);
+        await loadStats();
+        if (!busy) {
+            clearInterval(pollInterval);
+            pollInterval = null;
+        }
+    }, 2000);
+}
+
+async function showPreview(id) {
+    const r = await fetch(`/api/news/${id}`);
+    const news = await r.json();
+    if (!news || r.status === 404) return;
+    currentPreviewId = id;
+    document.getElementById('previewTitle').textContent = news.title || '无标题';
+    document.getElementById('previewUrl').href = news.url || '#';
+    const content = news.content || '';
+    document.getElementById('previewContent').textContent = content.length > 8000 ? content.slice(0, 8000) + '\n…（已截断）' : content;
+    document.getElementById('previewSummary').textContent = news.summary || '暂无摘要';
+    const rt = news.read_time || Math.max(1, Math.round(content.length / 500));
+    document.getElementById('previewReadTime').textContent = rt + ' 分钟（估算）';
+    document.getElementById('previewQuality').textContent = (news.quality_score != null ? news.quality_score : '—') + ' / 10';
+    const sel = document.getElementById('modalCategorySelect');
+    sel.innerHTML = buildCategoryOptions(news.category);
+    const tags = (news.tags || '').split(',').map(t => t.trim()).filter(Boolean);
+    document.getElementById('previewTags').innerHTML = tags.map(t =>
+        `<span class="tag">${escapeHtml(t)}<button type="button" onclick="removeTag('${escapeHtml(t)}')">&times;</button></span>`
+    ).join('');
+    const rm = document.getElementById('readModeToggle');
+    if (rm) {
+        rm.checked = false;
+        document.getElementById('previewSummary').classList.remove('reading-mode');
+    }
+    document.getElementById('previewModal').classList.add('show');
+}
+
+function closePreview() {
+    stopSpeaking();
+    document.getElementById('previewModal').classList.remove('show');
+    currentPreviewId = null;
+}
+
+async function handleTagInput(ev) {
+    if (ev.key !== 'Enter' || !currentPreviewId) return;
+    ev.preventDefault();
+    const input = document.getElementById('tagInput');
+    const tag = input.value.trim();
+    if (!tag) return;
+    const news = allNews.find(n => n.id === currentPreviewId);
+    const existing = (news && news.tags ? news.tags : '').split(',').map(t => t.trim()).filter(Boolean);
+    if (!existing.includes(tag)) existing.push(tag);
+    await fetch(`/api/news/${currentPreviewId}/tags`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tags: existing.join(',') })
+    });
+    input.value = '';
+    await loadNews();
+    showPreview(currentPreviewId);
+}
+
+async function removeTag(tag) {
+    if (!currentPreviewId) return;
+    const news = allNews.find(n => n.id === currentPreviewId);
+    const existing = (news && news.tags ? news.tags : '').split(',').map(t => t.trim()).filter(t => t && t !== tag);
+    await fetch(`/api/news/${currentPreviewId}/tags`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tags: existing.join(',') })
+    });
+    await loadNews();
+    showPreview(currentPreviewId);
+}
+
+function exportNews() {
+    const rows = allNews.filter(n => n.status === 'completed');
+    if (!rows.length) return showError('没有已完成的记录可导出');
+    let t = '新闻摘要导出\n' + '='.repeat(48) + '\n';
+    t += `时间: ${new Date().toLocaleString('zh-CN')}\n条数: ${rows.length}\n\n`;
+    rows.forEach((n, i) => {
+        t += `【${i + 1}】${n.title}\n分类: ${n.category || '未分类'}\n链接: ${n.url}\n摘要: ${n.summary || ''}\n\n`;
+    });
+    const blob = new Blob([t], { type: 'text/plain;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `新闻摘要_${formatDateShort(new Date().toISOString())}.txt`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    showSuccess('已导出');
+}
+
+async function refreshAll() {
+    await loadNews();
+    await loadStats();
+    showSuccess('已刷新');
+}
+
+document.getElementById('newsUrl').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && e.ctrlKey) {
+        e.preventDefault();
+        addNews();
+    }
+});
+
+document.getElementById('analyzeUrl').addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+        e.preventDefault();
+        analyzeSite();
+    }
+});
+
+document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+        closeLlmConfigModal();
+        closePreview();
+    }
+});
+
+document.getElementById('previewModal').addEventListener('click', e => {
+    if (e.target.id === 'previewModal') closePreview();
+});
+
+document.getElementById('llmConfigModal').addEventListener('click', e => {
+    if (e.target.id === 'llmConfigModal') closeLlmConfigModal();
+});
+
+let chartResizeTimer;
+window.addEventListener('resize', () => {
+    clearTimeout(chartResizeTimer);
+    chartResizeTimer = setTimeout(() => {
+        if (categoryChart) categoryChart.resize();
+        if (trendChart) trendChart.resize();
+    }, 120);
+});
+
+async function openLlmConfigModal() {
+    try {
+        const r = await fetch('/api/llm-config');
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.error || '加载失败');
+        document.getElementById('llmApiUrl').value = d.api_url || '';
+        document.getElementById('llmModel').value = d.model || '';
+        document.getElementById('llmMaxTokens').value = d.max_tokens != null ? d.max_tokens : 500;
+        document.getElementById('llmTemperature').value = d.temperature != null ? d.temperature : 0.7;
+        document.getElementById('llmApiKey').value = '';
+        document.getElementById('llmClearKey').checked = false;
+        const hint = document.getElementById('llmApiKeyHint');
+        if (d.api_key_configured) {
+            hint.textContent = d.api_key_from_db ? '（已保存在数据库，留空不修改）' : '（来自环境变量，留空不修改）';
+        } else {
+            hint.textContent = '（未配置，摘要不可用）';
+        }
+        document.getElementById('llmConfigModal').classList.add('show');
+    } catch (err) {
+        showError(err.message || '加载模型配置失败');
+    }
+}
+
+function closeLlmConfigModal() {
+    document.getElementById('llmConfigModal').classList.remove('show');
+}
+
+async function saveLlmConfig() {
+    let mt = parseInt(document.getElementById('llmMaxTokens').value, 10);
+    if (Number.isNaN(mt)) mt = 500;
+    let tf = parseFloat(document.getElementById('llmTemperature').value);
+    if (Number.isNaN(tf)) tf = 0.7;
+    const body = {
+        api_url: document.getElementById('llmApiUrl').value.trim(),
+        model: document.getElementById('llmModel').value.trim(),
+        max_tokens: mt,
+        temperature: tf,
+        clear_api_key: document.getElementById('llmClearKey').checked,
+    };
+    const key = document.getElementById('llmApiKey').value.trim();
+    if (key) body.api_key = key;
+    try {
+        const r = await fetch('/api/llm-config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        });
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.error || '保存失败');
+        showSuccess(d.message || '已保存');
+        closeLlmConfigModal();
+    } catch (err) {
+        showError(err.message || '保存失败');
+    }
+}
+
+(function initAnalyzeCountFromStorage() {
+    const el = document.getElementById('analyzeCount');
+    if (!el) return;
+    try {
+        const v = parseInt(localStorage.getItem('analyze_site_max_count'), 10);
+        if (v >= 1 && v <= 50) el.value = String(v);
+    } catch (e) { /* ignore */ }
+})();
+
+(async function init() {
+    await loadCategoryPresets();
+    await loadNews();
+    await loadStats();
+    setInterval(async () => { await loadNews(); await loadStats(); }, 20000);
+})();
+</script>
+</body>
+</html>
